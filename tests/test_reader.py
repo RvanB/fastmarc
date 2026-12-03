@@ -1,209 +1,100 @@
-"""Test core MARCReader functionality."""
+"""Record access, lifecycle and input handling."""
+
+import io
 
 import pytest
+
+from conftest import RECORDS
 from fastmarc import MARCReader
 
 
-class TestBasicReader:
-    """Test basic reader operations."""
-
-    def test_reader_len(self, marc_file):
-        """Test getting record count."""
-        with open(marc_file, "rb") as f:
-            reader = MARCReader(f)
-            count = len(reader)
-            assert count > 0
-            # Calling len again should return cached value
-            assert len(reader) == count
-
-    def test_reader_iteration(self, marc_file):
-        """Test iterating through records."""
-        with open(marc_file, "rb") as f:
-            reader = MARCReader(f)
-            count = 0
-            for record in reader:
-                count += 1
-                assert hasattr(record, 'leader')
-                if count == 10:
-                    break
-            assert count > 0
-            
-    def test_get_record(self, marc_file):
-        """Test getting individual records by index."""
-        with open(marc_file, "rb") as f:
-            reader = MARCReader(f).build_index()
-
-            # Get first record
-            rec = reader.get_record(0)
-            assert rec is not None
-            assert hasattr(rec, 'leader')
-
-            # Get middle record
-            mid = len(reader) // 2
-            rec = reader.get_record(mid)
-            assert rec is not None
-
-    def test_get_record_out_of_range(self, marc_file):
-        """Test that out of range index raises error."""
-        with open(marc_file, "rb") as f:
-            reader = MARCReader(f).build_index()
-
-            with pytest.raises(IndexError):
-                reader.get_record(len(reader) + 1)
-
-            with pytest.raises(IndexError):
-                reader.get_record(-1)
-
-    def test_context_manager(self, marc_file):
-        """Test using reader as context manager."""
-        with open(marc_file, "rb") as f:
-            with MARCReader(f) as reader:
-                count = len(reader)
-                assert count > 0
+def test_len_is_record_count(reader):
+    assert len(reader) == len(RECORDS)
 
 
-class TestIndexing:
-    """Test indexing functionality."""
-
-    def test_add_index_auto_mode(self, marc_file):
-        """Test add_index with auto-detected mode."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("control", "001")  # Should auto-detect as map
-                     .add_index("title", "245$a")  # Should auto-detect as mask
-                     .build_index())
-
-            assert len(reader) > 0
-
-    def test_add_index_explicit_map(self, marc_file):
-        """Test add_index with explicit map mode."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("control", "001", mode="map")
-                     .build_index())
-
-            # Get the map index
-            idx = reader.get_index("control")
-            assert isinstance(idx, dict)
-            assert len(idx) > 0
-
-    def test_add_index_explicit_mask(self, marc_file):
-        """Test add_index with explicit mask mode."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("title", "245$a", mode="mask")
-                     .build_index())
-
-            # Search should work
-            results = reader.search("245$a", "music")
-            assert isinstance(results, list)
-
-    def test_duplicate_index_name_raises(self, marc_file):
-        """Test that duplicate index names raise an error."""
-        with open(marc_file, "rb") as f:
-            reader = MARCReader(f).add_index("test", "001")
-
-            with pytest.raises(ValueError, match="already registered"):
-                reader.add_index("test", "245$a")
-
-    def test_build_index_multiple_times(self, marc_file):
-        """Test that build_index can be called multiple times safely."""
-        with open(marc_file, "rb") as f:
-            reader = MARCReader(f).add_index("title", "245$a")
-            reader.build_index()
-            count1 = len(reader)
-
-            # Call again
-            reader.build_index()
-            count2 = len(reader)
-
-            assert count1 == count2
+def test_records_are_counted_once_even_if_len_or_foreach_called_first(open_reader):
+    # Regression: len()/foreach() before build_index() used to double the record table.
+    reader = open_reader()
+    assert len(reader) == len(RECORDS)
+    reader.foreach(["001"], lambda fields: None)
+    reader.add_index("001", kind="exact").build_index()
+    assert len(reader) == len(RECORDS)
+    assert reader.lookup("001", "rec1") == [1]
 
 
-class TestSearch:
-    """Test search functionality."""
-
-    def test_search_with_mask_index(self, marc_file):
-        """Test fuzzy search with mask index."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("title", "245$a", mode="mask")
-                     .build_index())
-
-            results = reader.search("245$a", "music")
-            assert isinstance(results, list)
-            # Verify results are valid indices
-            for idx in results[:5]:
-                rec = reader.get_record(idx)
-                title = rec['245']['a'] if '245' in rec and 'a' in rec['245'] else ""
-                assert 'music' in title.lower()
-
-    def test_search_with_map_index(self, marc_file):
-        """Test exact search with map index."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("control", "001", mode="map")
-                     .build_index())
-
-            # Get a real control number first
-            rec = reader.get_record(0)
-            control_num = rec['001'].data if '001' in rec else None
-
-            if control_num:
-                results = reader.search("001", control_num)
-                assert len(results) >= 1
-                assert 0 in results
-
-    def test_search_no_index_sequential(self, marc_file):
-        """Test search without index performs sequential scan."""
-        with open(marc_file, "rb") as f:
-            reader = MARCReader(f).build_index()
-
-            # Search a field we haven't indexed
-            results = reader.search("260$a", "New York")
-            assert isinstance(results, list)
-
-    def test_search_nonexistent(self, marc_file):
-        """Test searching for nonexistent values."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("title", "245$a")
-                     .build_index())
-
-            results = reader.search("245$a", "xyzabc123nonexistent")
-            assert results == []
+def test_getitem_returns_pymarc_records_in_file_order(reader):
+    assert [reader[i]["001"].data for i in range(len(reader))] == [r["001"].data for r in RECORDS]
+    assert reader[-1]["001"].data == "ocm123456"
+    assert reader.get_record(2)["245"]["a"] == "Music theory: 2nd ed."
 
 
-class TestCustomCharset:
-    """Test custom charset for efficient indexing."""
+def test_getitem_out_of_range(reader):
+    with pytest.raises(IndexError):
+        reader[len(RECORDS)]
+    with pytest.raises(IndexError):
+        reader[-len(RECORDS) - 1]
 
-    def test_custom_charset_digits(self, marc_file):
-        """Test custom charset with digits only."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("title", "245$a")
-                     .build_index(charset="0123456789"))
 
-            # Should still work
-            results = reader.search("245$a", "2020")
-            assert isinstance(results, list)
+def test_iteration_yields_every_record_and_can_be_nested(reader):
+    ids = [rec["001"].data for rec in reader]
+    assert ids == [r["001"].data for r in RECORDS]
+    pairs = [(a["001"].data, b["001"].data) for a in reader for b in reader]
+    assert len(pairs) == len(RECORDS) ** 2
 
-    def test_custom_charset_small(self, marc_file):
-        """Test custom charset with small character set."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("title", "245$a")
-                     .build_index(charset="aeiou"))
 
-            results = reader.search("245$a", "music")
-            assert isinstance(results, list)
+def test_seek_map_points_at_each_record(reader, marc_bytes):
+    offsets = reader.get_seek_map()
+    assert offsets[0] == 0
+    assert offsets == sorted(offsets)
+    for i, off in enumerate(offsets):
+        assert marc_bytes[off:off + 5] == RECORDS[i].as_marc()[:5]
 
-    def test_default_charset(self, marc_file):
-        """Test default charset (a-z, 0-9)."""
-        with open(marc_file, "rb") as f:
-            reader = (MARCReader(f)
-                     .add_index("title", "245$a")
-                     .build_index())  # No charset = default
 
-            results = reader.search("245$a", "music")
-            assert isinstance(results, list)
+def test_marc8_record_is_decoded(reader):
+    assert reader[5]["245"]["a"] == "café culture"
+
+
+def test_close_is_idempotent_and_blocks_further_use(open_reader):
+    reader = open_reader()
+    reader.close()
+    reader.close()
+    assert len(reader) == 0
+    for call in (lambda: reader[0], lambda: reader.search("245$a", "x"),
+                 lambda: reader.lookup("001", "x"), lambda: reader.get_all_values("001")):
+        with pytest.raises(ValueError, match="closed"):
+            call()
+
+
+def test_context_manager_closes(marc_path):
+    with open(marc_path, "rb") as f:
+        with MARCReader(f) as reader:
+            assert len(reader) == len(RECORDS)
+        with pytest.raises(ValueError, match="closed"):
+            reader[0]
+
+
+def test_empty_input():
+    assert len(MARCReader(io.BytesIO(b""))) == 0
+
+
+def test_trailing_padding_is_ignored(marc_bytes):
+    assert len(MARCReader(io.BytesIO(marc_bytes + b"\n\x1a"))) == len(RECORDS)
+
+
+def test_truncated_or_garbage_data_fails_loudly(marc_bytes):
+    with pytest.raises(ValueError, match="Malformed MARC data"):
+        MARCReader(io.BytesIO(marc_bytes[:-10]))
+    with pytest.raises(ValueError, match="Malformed MARC data"):
+        MARCReader(io.BytesIO(marc_bytes + b"garbage"))
+
+
+def test_text_mode_stream_is_rejected():
+    with pytest.raises(TypeError, match="binary mode"):
+        MARCReader(io.StringIO("00010"))
+
+
+def test_text_mode_file_is_rejected(marc_path):
+    # Regression: a real text-mode file has a fileno, so it used to be memory-mapped anyway.
+    with open(marc_path, "r", encoding="latin-1") as f:
+        with pytest.raises(TypeError, match="binary mode"):
+            MARCReader(f)

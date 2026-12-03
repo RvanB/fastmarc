@@ -1,253 +1,108 @@
-"""Type stubs for fastmarc.reader Cython extension."""
+"""Type stubs for the fastmarc.reader Cython extension."""
 
-from typing import Any, Iterator, Literal
-from typing_extensions import Self
+from collections.abc import Callable, Iterable, Iterator
+from typing import BinaryIO, Literal, Self, SupportsIndex
+
 import pymarc
 
-class MARCReader:
-    """Fast MARC21 record reader with optional indexing support."""
+KINDS: tuple[Literal["exact"], Literal["contains"]]
 
-    fp: Any
-    """File-like object containing MARC records."""
+class MARCReader:
+    """Random-access reader for a binary MARC file.
+
+    Records are located when the reader is created, so len(), reader[i],
+    iteration, lookup() and search() work immediately. Indexes are optional
+    and only make lookup() / search() faster; they never change results.
+
+    Field specs are a 3-character tag, optionally followed by "$" and one
+    subfield code: "001", "245$a". A bare data-field tag ("245") means the
+    whole field, including indicators and subfield delimiters.
+    """
 
     @property
-    def indexing_enabled(self) -> bool:
-        """Check if indexing is enabled."""
-        ...
-
-    def __init__(self, fp: Any, **kwargs: Any) -> None:
+    def fp(self) -> BinaryIO: ...
+    def __init__(self, fp: BinaryIO, *, force_utf8: bool = False) -> None:
         """
-        Initialize MARC reader.
-
         Args:
-            fp: File-like object opened in binary mode containing MARC records
-            **kwargs: Additional arguments (reserved for future use)
-        """
-        ...
+            fp: File object opened in binary mode. Real files are memory-mapped;
+                other file-like objects (e.g. io.BytesIO) are read into memory.
+            force_utf8: Decode every record as UTF-8, ignoring leader/09.
 
+        Raises:
+            ValueError: The data is not a sequence of MARC records (bytes that
+                are not whitespace padding follow the last valid record).
+            TypeError: fp is opened in text mode.
+        """
+    def close(self) -> None:
+        """Release the memory map and buffers. Safe to call more than once."""
+    def __enter__(self) -> Self: ...
+    def __exit__(self, *exc: object) -> None: ...
+
+    # Record access
+    def __len__(self) -> int: ...
+    def __getitem__(self, idx: SupportsIndex) -> pymarc.Record:
+        """The record at position idx (negative indices allowed)."""
+    def get_record(self, idx: SupportsIndex) -> pymarc.Record:
+        """Same as reader[idx]."""
+    def __iter__(self) -> Iterator[pymarc.Record]: ...
+    def get_seek_map(self) -> list[int]:
+        """Byte offset of every record."""
+
+    # Indexing
     def add_index(
         self,
-        name: str,
         field_spec: str,
-        mode: Literal["mask", "map"] | None = None,
+        *,
+        kind: Literal["exact", "contains"],
+        charset: str | None = None,
     ) -> Self:
-        """
-        Register a named index for a field (mask or map mode).
+        """Register an index on a field.
 
         Args:
-            name: String identifier for this index (used in search operations)
-            field_spec: Field specification (e.g., "001", "245$a", "020$a")
-            mode: Indexing mode:
-                  "mask" - Bitmask for substring search (fuzzy matching)
-                  "map" - Hash map for exact lookup (O(1) retrieval)
-                  None - Auto-detect: "map" for control fields (001-009), "mask" otherwise
-
-        Returns:
-            self (for method chaining)
+            kind: "exact" speeds up lookup(); "contains" speeds up search().
+            charset: ("contains" only) ASCII characters that get their own mask
+                bit; all others share one. Up to 63. Default: a-z and 0-9.
 
         Raises:
-            RuntimeError: If called after .build_index() has been called
-            ValueError: If index name already registered or mode is invalid
+            ValueError: Invalid field spec, kind or charset, or the index exists.
         """
-        ...
-
-    def build_index(self, charset: str | None = None) -> Self:
-        """
-        Build the record index.
-
-        Must be invoked before using search(), len(), get_record().
-        Streaming iteration without calling .build_index() is supported.
-
-        Args:
-            charset: Optional custom character set for fuzzy indexing. If provided,
-                    only these characters will be indexed for fuzzy search.
-
-        Returns:
-            self (for method chaining)
-        """
-        ...
-
-    def close(self) -> None:
-        """Release resources (mmap + C buffers). Safe to call multiple times."""
-        ...
-
-    def get_record(self, idx: int) -> pymarc.Record:
-        """
-        Return the pymarc.Record at the given index.
-
-        Args:
-            idx: Zero-based record index
-
-        Returns:
-            pymarc.Record at the specified index
+    def build_index(self) -> Self:
+        """Build registered indexes now, in one pass (otherwise done on first use)."""
+    def get_index(self, field_spec: str) -> dict[str, list[int]]:
+        """The 'exact' index on field_spec: value -> record indices. Do not modify it.
 
         Raises:
-            RuntimeError: If .build_index() not yet called
-            IndexError: If index out of range
+            ValueError: field_spec has no 'exact' index.
         """
-        ...
 
-    def get_seek_map(self) -> list[int]:
-        """
-        Return list of record start offsets (byte positions in file).
+    # Queries
+    def lookup(self, field_spec: str, value: str) -> list[int]:
+        """Indices of records where some occurrence of field_spec equals value exactly."""
+    def search(
+        self,
+        field_spec: str,
+        text: str,
+        *,
+        ignore_case: bool = True,
+        ignore_diacritics: bool = False,
+    ) -> list[int]:
+        """Indices of records where some occurrence of field_spec contains text.
 
-        Returns:
-            List of file offsets, one per record
-        """
-        ...
-
-    def get_index(self, name: str) -> dict[str, list[int]]:
-        """
-        Return the map index for a named index (value -> list of record indices).
+        Both are NFC-normalised, so Unicode composition never matters.
 
         Args:
-            name: Index name (must be mode="map")
-
-        Returns:
-            dict mapping field values (str) to list of record indices
+            ignore_case: compare case-folded ("STRASSE" matches "Straße").
+            ignore_diacritics: drop combining marks and map Ł Ø Đ Ħ to L O D H
+                ("lodz" matches "Łódź").
 
         Raises:
-            ValueError: If index name not found or index mode is not "map"
-            RuntimeError: If .build_index() not yet called
+            ValueError: text is empty, or empty once diacritics are removed.
         """
-        ...
-
     def get_all_values(self, field_spec: str) -> list[list[str]]:
-        """
-        Get all values of a field from every record in the file.
-
-        Scans through all records and extracts the specified field/subfield,
-        returning a list of lists where each entry corresponds to one record.
-
-        Args:
-            field_spec: Field specification (e.g., "001", "245$a", "650$a")
-
-        Returns:
-            List of lists, one per record (length = number of records).
-            Each inner list contains all occurrences of the field in that record.
-            Empty inner list if the record doesn't have that field.
-
-        Raises:
-            RuntimeError: If .build_index() not yet called
-        """
-        ...
-
+        """Every value of field_spec, one list per record (empty if the field is absent)."""
     def foreach(
-        self, field_specs: list[str], callable: Any
+        self,
+        field_specs: Iterable[str],
+        fn: Callable[[dict[str, list[str]]], object],
     ) -> None:
-        """
-        Execute a callable on specified fields for every record.
-
-        Efficiently loops through all records once, extracting the specified fields
-        and calling the provided callable with a dict of field values for each record.
-        This is more memory-efficient than get_all_values() since values are not
-        accumulated in memory.
-
-        Args:
-            field_specs: List of field specifications (e.g., ["650$a", "008", "264$c"])
-            callable: Python callable that accepts one argument - a dict mapping
-                     field_spec -> list of values for that record
-
-        Returns:
-            None
-
-        Example:
-            ```python
-            from collections import Counter
-
-            # Count all subjects
-            subject_counts = Counter()
-            def count_subjects(fields):
-                for subject in fields.get("650$a", []):
-                    subject_counts[subject.strip()] += 1
-
-            reader.foreach(["650$a"], count_subjects)
-            print(f"Top subjects: {subject_counts.most_common(10)}")
-
-            # Multi-field example: extract years from 008 or 264$c
-            years = Counter()
-            def extract_year(fields):
-                if "008" in fields and fields["008"]:
-                    year = fields["008"][0][7:11]
-                    if year.isdigit():
-                        years[year] += 1
-                elif "264$c" in fields and fields["264$c"]:
-                    import re
-                    match = re.search(r'(19|20)\\d{2}', fields["264$c"][0])
-                    if match:
-                        years[match.group(0)] += 1
-
-            reader.foreach(["008", "264$c"], extract_year)
-            ```
-
-        Note:
-            Does not require .build_index() to be called first. Will build
-            the record offset index if not already built, but does not build
-            search indexes.
-        """
-        ...
-
-    def search(self, field_spec: str, text: str) -> list[int]:
-        """
-        Search for records containing text in the specified field.
-
-        Automatically uses index if available (map or mask mode), otherwise performs
-        sequential scan through all records.
-
-        Args:
-            field_spec: Field specification (e.g., "245$a", "001", "020$a")
-            text: Text to search for (exact match for map mode, substring for mask/sequential)
-
-        Returns:
-            List of record indices (may be empty, single item, or multiple for collisions)
-
-        Raises:
-            RuntimeError: If .build_index() not yet called
-        """
-        ...
-
-    def __len__(self) -> int:
-        """
-        Get total record count.
-
-        Returns:
-            Number of records in the file
-
-        Note:
-            Automatically scans the file to count records if not already done.
-            The count is cached for subsequent calls.
-        """
-        ...
-
-    def __iter__(self) -> Iterator[pymarc.Record]:
-        """
-        Iterate through records.
-
-        Yields:
-            pymarc.Record objects
-
-        Note:
-            Works both with and without .build_index() being called.
-            Resets iteration position to start.
-        """
-        ...
-
-    def __next__(self) -> pymarc.Record:
-        """
-        Get next record in iteration.
-
-        Returns:
-            Next pymarc.Record
-
-        Raises:
-            StopIteration: When no more records available
-        """
-        ...
-
-    def __enter__(self) -> Self:
-        """Context manager entry."""
-        ...
-
-    def __exit__(self, *args: Any) -> None:
-        """Context manager exit - calls close()."""
-        ...
+        """Call fn({field_spec: [values]}) once per record, in file order."""
