@@ -79,7 +79,10 @@ class MARCReader:
     def lookup(self, field_spec: str, value: str) -> list[int]:
         """Indices of records where some occurrence of field_spec equals value exactly."""
     def search(self, field_spec: str, text: str) -> list[int]:
-        """Indices of records where some occurrence of field_spec contains text, ignoring case.
+        """Indices of records where some occurrence of field_spec contains text.
+
+        Both are compared NFC-normalised and case-folded: case and Unicode composition
+        don't matter, accents do ("STRASSE" matches "Straße"; "cafe" not "café").
 
         Raises:
             ValueError: text is empty.

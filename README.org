@@ -47,7 +47,7 @@ Repeating fields and subfields are handled: every occurrence is checked.
 | Method                    | Matches when an occurrence of the field...           | Speed it up with              |
 |---------------------------+------------------------------------------------------+-------------------------------|
 | ~lookup(spec, value)~     | equals ~value~ exactly (case-sensitive)              | ~add_index(spec, kind="exact")~ |
-| ~search(spec, text)~      | contains ~text~, ignoring case                       | ~add_index(spec, kind="contains")~ |
+| ~search(spec, text)~      | contains ~text~, ignoring case (see below)           | ~add_index(spec, kind="contains")~ |
 
 The method decides what matches; an index only decides how fast. Every query works without an
 index (by scanning every record), and adding or removing an index never changes its results.
@@ -65,9 +65,15 @@ Indexes are built together, in one pass over the file, on the first query (or ca
 
 ** Text matching
 
-~search()~ ignores case and Unicode normalisation: ~"études"~ matches ~"Études"~ whether the
-file stores ~É~ precomposed or as ~E~ + combining accent. Records are decoded according to
-leader/09 (UTF-8 or MARC-8), as pymarc does; pass ~force_utf8=True~ to always use UTF-8.
+~search()~ compares both the query and the field NFC-normalised and case-folded. Case and
+Unicode composition don't matter, but accents do:
+
+- ~"études"~ matches ~"Études"~, whether the file stores ~É~ precomposed or as ~E~ + combining accent
+- ~"STRASSE"~ matches ~"Straße"~
+- ~"cafe"~ does not match ~"café"~
+
+Records are decoded according to leader/09 (UTF-8 or MARC-8), as pymarc does; pass
+~force_utf8=True~ to always use UTF-8.
 
 * Examples
 

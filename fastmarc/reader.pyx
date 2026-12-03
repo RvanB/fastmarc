@@ -1,6 +1,7 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, initializedcheck=False
 """Fast, index-backed access to binary MARC (ISO 2709) files."""
 
+import io
 import mmap
 import operator
 import re
@@ -186,30 +187,30 @@ cdef list _occurrences(const unsigned char* rec, Py_ssize_t reclen,
     return out
 
 
-cdef bint _contains_ascii(const unsigned char* rec, Py_ssize_t reclen,
-                          const unsigned char* tag, unsigned char code,
-                          const unsigned char* needle, Py_ssize_t nlen) noexcept nogil:
-    """True if any occurrence contains `needle` (lowercase ASCII), ignoring ASCII case."""
-    cdef _OccIter it
-    cdef const unsigned char* p
-    cdef Py_ssize_t n
-    _occ_init(&it, rec, reclen, tag, code)
-    while _occ_next(&it, &p, &n):
-        if _memmem_icase(p, n, needle, nlen):
-            return 1
-    return 0
+cdef inline bint _plain_ascii(const unsigned char* p, Py_ssize_t n) noexcept nogil:
+    """True if bytes decode to the same ASCII text in UTF-8 and MARC-8.
+
+    ESC (0x1B) is excluded because MARC-8 escape sequences are ASCII-range bytes
+    that change the meaning of what follows. For plain ASCII, _fold(text) is
+    simply the lowercase text, so it can be matched byte-wise.
+    """
+    cdef Py_ssize_t i
+    for i in range(n):
+        if p[i] >= 0x80 or p[i] == 0x1B:
+            return 0
+    return 1
 
 
 cdef str _decode(bytes raw, bint utf8):
-    if raw.isascii():
-        return raw.decode("ascii")
     if utf8:
         return raw.decode("utf-8", "replace")
+    if _plain_ascii(raw, len(raw)):
+        return raw.decode("ascii")
     return marc8_to_unicode(raw)
 
 
 cdef inline str _fold(str s):
-    """Normalisation used for non-ASCII `contains` matching."""
+    """The form search() compares in: NFC-normalised and case-folded."""
     return unicodedata.normalize("NFC", s).casefold()
 
 
@@ -301,6 +302,8 @@ cdef class _ContainsIndex:
 
 cdef object _load(object fp):
     """Memory-map fp if possible, otherwise read it fully into memory."""
+    if isinstance(fp, io.TextIOBase):
+        raise TypeError("fp must be a file object opened in binary mode ('rb')")
     try:
         fileno = fp.fileno()
     except (AttributeError, OSError, ValueError):
@@ -453,8 +456,46 @@ cdef class MARCReader:
         return pymarc.Record(data=self._buf[p:p + self._lengths[i]], force_utf8=self._force_utf8)
 
     cdef list _values(self, Py_ssize_t i, const unsigned char* tag, unsigned char code):
+        self._check_open()  # a foreach() callback may have closed the reader
         cdef bint utf8 = self._is_utf8(i)
         return [_decode(raw, utf8) for raw in _occurrences(self._rec(i), self._lengths[i], tag, code)]
+
+    cdef uint64_t _folded_mask(self, Py_ssize_t i, const unsigned char* tag, unsigned char code,
+                               _ContainsIndex cidx) except? 0:
+        """Mask of the characters in _fold() of every occurrence."""
+        cdef _OccIter it
+        cdef const unsigned char* p
+        cdef Py_ssize_t n
+        cdef uint64_t m = 0
+        cdef bytes folded
+        _occ_init(&it, self._rec(i), self._lengths[i], tag, code)
+        while _occ_next(&it, &p, &n):
+            if _plain_ascii(p, n):
+                m |= cidx.mask_of(p, n)  # the charmap already ignores ASCII case
+            else:
+                folded = _fold(_decode(<bytes> p[:n], self._is_utf8(i))).encode("utf-8")
+                m |= cidx.mask_of(folded, len(folded))
+        return m
+
+    cdef bint _folded_contains(self, Py_ssize_t i, const unsigned char* tag, unsigned char code,
+                               str folded, bytes needle) except -1:
+        """True if _fold() of some occurrence contains `folded`.
+
+        `needle` is `folded` as ASCII bytes, or None if `folded` is not ASCII.
+        """
+        cdef _OccIter it
+        cdef const unsigned char* p
+        cdef Py_ssize_t n
+        _occ_init(&it, self._rec(i), self._lengths[i], tag, code)
+        while _occ_next(&it, &p, &n):
+            if _plain_ascii(p, n):
+                # Folding plain ASCII only lowercases it, and it can never contain
+                # a non-ASCII query.
+                if needle is not None and _memmem_icase(p, n, needle, len(needle)):
+                    return 1
+            elif folded in _fold(_decode(<bytes> p[:n], self._is_utf8(i))):
+                return 1
+        return 0
 
     # ----------------------------------------------------------- record access
 
@@ -523,11 +564,8 @@ cdef class MARCReader:
     cdef void _ensure_built(self) except *:
         cdef list exact = []      # (spec, tag, code, dict)
         cdef list contains = []   # (spec, tag, code, _ContainsIndex)
-        cdef Py_ssize_t i, n
+        cdef Py_ssize_t i
         cdef const unsigned char* rec
-        cdef const unsigned char* p
-        cdef _OccIter it
-        cdef uint64_t m
         cdef _ContainsIndex cidx
         cdef bytes tag
         cdef dict d
@@ -544,11 +582,7 @@ cdef class MARCReader:
         for i in range(self._n):
             rec = self._rec(i)
             for spec, tag, code, cidx in contains:
-                m = 0
-                _occ_init(&it, rec, self._lengths[i], tag, code)
-                while _occ_next(&it, &p, &n):
-                    m |= cidx.mask_of(p, n)
-                cidx.put(i, m)
+                cidx.put(i, self._folded_mask(i, tag, code, cidx))
             if exact:
                 utf8 = self._is_utf8(i)
                 for spec, tag, code, d in exact:
@@ -604,8 +638,10 @@ cdef class MARCReader:
     def search(self, field_spec, text):
         """Indices of records where some occurrence of field_spec contains text.
 
-        Matching ignores case. Uses a 'contains' index on field_spec as a prefilter
-        if there is one, otherwise checks every record.
+        Both sides are compared NFC-normalised and case-folded, so case and Unicode
+        composition don't matter but accents do ("STRASSE" matches "Straße";
+        "cafe" does not match "café"). Uses a 'contains' index on field_spec as a
+        prefilter if there is one, otherwise checks every record.
         """
         self._check_open()
         tag, code = _parse_spec(field_spec)
@@ -618,29 +654,22 @@ cdef class MARCReader:
         cdef const unsigned char* tag_p = <bytes> tag
         cdef unsigned char code_c = code
         cdef _ContainsIndex cidx = self._contains.get(field_spec)
-        cdef str nfc = unicodedata.normalize("NFC", text)
-        cdef bint ascii = nfc.isascii()
-        cdef bytes needle = nfc.lower().encode("ascii") if ascii else b""
-        cdef str folded = None if ascii else _fold(nfc)
-        cdef bytes mask_chars
+        cdef str folded = _fold(text)
+        cdef bytes needle = folded.encode("ascii") if folded.isascii() else None
+        cdef bytes folded_utf8 = folded.encode("utf-8")
         cdef uint64_t qmask = 0
         cdef Py_ssize_t i
         cdef list out = []
 
         if cidx is not None:
-            # Only ASCII characters are guaranteed to appear as the same bytes in
-            # matching data (whatever its encoding or normal form), so only they
-            # may contribute to the prefilter mask.
-            mask_chars = "".join(c for c in nfc if c.isascii()).encode("ascii")
-            qmask = cidx.mask_of(mask_chars, len(mask_chars))
+            # Record masks are built from folded values, so every byte of a folded
+            # match is in the record's mask.
+            qmask = cidx.mask_of(folded_utf8, len(folded_utf8))
 
         for i in range(self._n):
             if cidx is not None and (cidx.get(i) & qmask) != qmask:
                 continue
-            if ascii:
-                if _contains_ascii(self._rec(i), self._lengths[i], tag_p, code_c, needle, len(needle)):
-                    out.append(i)
-            elif any(folded in _fold(v) for v in self._values(i, tag_p, code_c)):
+            if self._folded_contains(i, tag_p, code_c, folded, needle):
                 out.append(i)
         return out
 

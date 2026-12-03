@@ -1,7 +1,10 @@
 """lookup() / search() semantics, and that indexes never change results."""
 
+import io
+
 import pytest
 
+from conftest import _record
 from fastmarc import MARCReader
 
 QUERIES = [
@@ -132,3 +135,34 @@ def test_query_argument_validation(reader):
         reader.search("245$a", "")
     with pytest.raises(TypeError):
         reader.lookup("001", 123)
+
+
+def _reader_of(*records, **index):
+    reader = MARCReader(io.BytesIO(b"".join(rec.as_marc() for rec in records)))
+    for spec, kind in index.items():
+        reader.add_index(spec.replace("_", "$"), kind=kind)
+    return reader
+
+
+UNICODE_TITLES = [
+    _record("u0", ["Straße"]),        # ß: casefolds to "ss"
+    _record("u1", ["Café"]),           # precomposed é
+    _record("u2", ["Café"]),          # decomposed é
+    _record("u3", ["ſéance"]),    # long s: casefolds to "s"
+    _record("u4", ["cafe au lait"]),
+]
+
+
+@pytest.mark.parametrize("index", [{}, {"245_a": "contains"}], ids=["no-index", "contains-index"])
+@pytest.mark.parametrize("text, expected", [
+    ("STRASSE", [0]),       # ASCII query, non-ASCII data
+    ("straße", [0]),
+    ("cafe", [4]),          # accents matter, whatever the composition of the data
+    ("CAFÉ", [1, 2]),       # case and composition don't
+    ("Café", [1, 2]),
+    ("SÉ", [3]),            # the raw bytes of "ſé" contain no ASCII "s"
+])
+def test_search_compares_normalised_casefolded_text(index, text, expected):
+    # Regression: ASCII queries were matched byte-wise against non-ASCII data, and
+    # contains-index masks were built from raw bytes, so results depended on both.
+    assert _reader_of(*UNICODE_TITLES, **index).search("245$a", text) == expected

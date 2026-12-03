@@ -78,9 +78,10 @@ trimming).
 
 ** ~search(field_spec, text)~
 
-Records where some occurrence of ~field_spec~ contains ~text~, ignoring case. Non-ASCII text
-is compared after NFC normalisation and case folding, so precomposed and decomposed
-accents match each other. Raises ~ValueError~ if ~text~ is empty.
+Records where some occurrence of ~field_spec~ contains ~text~, with both NFC-normalised and
+case-folded (~unicodedata.normalize("NFC", s).casefold()~). Case and Unicode composition
+don't matter; accents do: ~"STRASSE"~ matches ~"Straße"~, ~"cafe"~ doesn't match ~"café"~.
+Raises ~ValueError~ if ~text~ is empty.
 
 * Bulk extraction
 

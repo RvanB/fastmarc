@@ -91,3 +91,10 @@ def test_truncated_or_garbage_data_fails_loudly(marc_bytes):
 def test_text_mode_stream_is_rejected():
     with pytest.raises(TypeError, match="binary mode"):
         MARCReader(io.StringIO("00010"))
+
+
+def test_text_mode_file_is_rejected(marc_path):
+    # Regression: a real text-mode file has a fileno, so it used to be memory-mapped anyway.
+    with open(marc_path, "r", encoding="latin-1") as f:
+        with pytest.raises(TypeError, match="binary mode"):
+            MARCReader(f)
