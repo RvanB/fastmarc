@@ -78,14 +78,25 @@ class MARCReader:
     # Queries
     def lookup(self, field_spec: str, value: str) -> list[int]:
         """Indices of records where some occurrence of field_spec equals value exactly."""
-    def search(self, field_spec: str, text: str) -> list[int]:
+    def search(
+        self,
+        field_spec: str,
+        text: str,
+        *,
+        ignore_case: bool = True,
+        ignore_diacritics: bool = False,
+    ) -> list[int]:
         """Indices of records where some occurrence of field_spec contains text.
 
-        Both are compared NFC-normalised and case-folded: case and Unicode composition
-        don't matter, accents do ("STRASSE" matches "Straße"; "cafe" not "café").
+        Both are NFC-normalised, so Unicode composition never matters.
+
+        Args:
+            ignore_case: compare case-folded ("STRASSE" matches "Straße").
+            ignore_diacritics: drop combining marks and map Ł Ø Đ Ħ to L O D H
+                ("lodz" matches "Łódź").
 
         Raises:
-            ValueError: text is empty.
+            ValueError: text is empty, or empty once diacritics are removed.
         """
     def get_all_values(self, field_spec: str) -> list[list[str]]:
         """Every value of field_spec, one list per record (empty if the field is absent)."""

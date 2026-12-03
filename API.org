@@ -76,12 +76,17 @@ without an index.
 Records where some occurrence of ~field_spec~ equals ~value~ exactly (case-sensitive, no
 trimming).
 
-** ~search(field_spec, text)~
+** ~search(field_spec, text, *, ignore_case=True, ignore_diacritics=False)~
 
-Records where some occurrence of ~field_spec~ contains ~text~, with both NFC-normalised and
-case-folded (~unicodedata.normalize("NFC", s).casefold()~). Case and Unicode composition
-don't matter; accents do: ~"STRASSE"~ matches ~"Straße"~, ~"cafe"~ doesn't match ~"café"~.
-Raises ~ValueError~ if ~text~ is empty.
+Records where some occurrence of ~field_spec~ contains ~text~. Both are NFC-normalised first,
+so precomposed and decomposed accents always match each other. Then:
+
+- ~ignore_case~: compare case-folded (~str.casefold~), so ~"STRASSE"~ matches ~"Straße"~.
+- ~ignore_diacritics~: remove combining marks after decomposition (~é~ → ~e~) and map the
+  stroked letters ~Ł ł Ø ø Đ đ Ħ ħ~ to ~L l O o D d H h~, so ~"lodz"~ matches ~"Łódź"~.
+  Other letters that are not decomposable (~æ~, ~ß~, ~þ~) are left alone.
+
+Raises ~ValueError~ if ~text~ is empty, or becomes empty once diacritics are removed.
 
 * Bulk extraction
 

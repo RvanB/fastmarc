@@ -166,3 +166,59 @@ def test_search_compares_normalised_casefolded_text(index, text, expected):
     # Regression: ASCII queries were matched byte-wise against non-ASCII data, and
     # contains-index masks were built from raw bytes, so results depended on both.
     assert _reader_of(*UNICODE_TITLES, **index).search("245$a", text) == expected
+
+
+OPTION_TITLES = UNICODE_TITLES + [
+    _record("o5", ["Łódź"]),        # Łódź: stroked Ł does not decompose
+    _record("o6", ["Ørsted"]),                # Ørsted
+    _record("o7", ["Music theory"]),
+    _record("o8", ["MÜNCHEN"]),               # MÜNCHEN
+]
+OPTIONS = [
+    {},
+    {"ignore_case": False},
+    {"ignore_diacritics": True},
+    {"ignore_case": False, "ignore_diacritics": True},
+]
+
+
+@pytest.mark.parametrize("options", OPTIONS, ids=lambda o: ",".join(f"{k}={v}" for k, v in o.items()) or "defaults")
+def test_contains_index_never_changes_results_for_any_option(options):
+    plain = _reader_of(*OPTION_TITLES)
+    indexed = _reader_of(*OPTION_TITLES, **{"245_a": "contains"})
+    for text in ["cafe", "CAFÉ", "Café", "lodz", "LÓDŹ", "Łódź", "orsted", "Ørsted", "music",
+                 "Music", "münchen", "MUNCHEN", "STRASSE", "Straße", "sé", "SEANCE", "ſ"]:
+        assert indexed.search("245$a", text, **options) == plain.search("245$a", text, **options), text
+
+
+@pytest.mark.parametrize("text, options, expected", [
+    ("music", {}, [7]),
+    ("music", {"ignore_case": False}, []),
+    ("Music", {"ignore_case": False}, [7]),
+    ("cafe", {}, [4]),                                   # accents count by default
+    ("cafe", {"ignore_diacritics": True}, [1, 2, 4]),    # precomposed, decomposed and plain
+    ("CAFE", {"ignore_diacritics": True}, [1, 2, 4]),
+    ("CAFE", {"ignore_case": False, "ignore_diacritics": True}, []),
+    ("Cafe", {"ignore_case": False, "ignore_diacritics": True}, [1, 2]),
+    ("lodz", {"ignore_diacritics": True}, [5]),          # Ł -> L, ó -> o, ź -> z
+    ("orsted", {"ignore_diacritics": True}, [6]),        # Ø -> O
+    ("MUNCHEN", {"ignore_case": False, "ignore_diacritics": True}, [8]),
+    ("munchen", {"ignore_case": False, "ignore_diacritics": True}, []),
+    ("STRASSE", {"ignore_case": False}, []),
+])
+def test_search_options(text, options, expected):
+    assert _reader_of(*OPTION_TITLES).search("245$a", text, **options) == expected
+
+
+def test_search_options_apply_to_marc8_records(reader):
+    assert reader.search("245$a", "cafe culture", ignore_diacritics=True) == [5]
+
+
+def test_text_that_is_only_diacritics_is_rejected_when_ignoring_them(reader):
+    with pytest.raises(ValueError, match="empty once diacritics are removed"):
+        reader.search("245$a", "́", ignore_diacritics=True)
+
+
+def test_search_options_are_keyword_only(reader):
+    with pytest.raises(TypeError):
+        reader.search("245$a", "music", False)
