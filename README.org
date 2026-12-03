@@ -1,235 +1,180 @@
-#+TITLE: FastMARC
+#+TITLE: fastmarc
 #+OPTIONS: toc:nil num:nil
 
-High-performance MARC record reader designed for fast retrieval, search, and analysis.
+Fast random access, lookup and search over binary MARC (ISO 2709) files.
+Records come back as ~pymarc.Record~ objects, so existing pymarc code keeps working.
 
-* Features
+- *Instant record access*: the file is memory-mapped and records are located by their
+  length prefix, without parsing. ~len(reader)~ and ~reader[i]~ are immediate.
+- *Exact lookup and substring search* on any field, with optional indexes that make them fast.
+- *Bulk field extraction* (~get_all_values~, ~foreach~) without building pymarc objects.
 
-- *Indexing*: Index for both exact and fuzzy matching, useful for looking up identifiers or searching for text
-- *Custom charsets*: Optimize memory by adjusting the character set used for indexing.
-- *Optimized for MARC binary*: Taking full advantage of the binary MARC format, fastmarc rips through hundreds of thousands of records in the blink of an eye.
-- *Compatibility with PyMARC*: Returns ~pymarc.Record~ objects for familiar record access
+* Install
 
-* Quick Start
+Not on PyPI yet:
+
+#+begin_src bash
+pip install git+https://github.com/RvanB/fastmarc.git
+#+end_src
+
+* Quick start
 
 #+begin_src python
 from fastmarc import MARCReader
 
-with open("records.mrc", "rb") as f:
-    reader = (MARCReader(f)
-        .add_index("title", "245$a")     # Register named index
-        .build_index())                        # Build index
+with open("records.mrc", "rb") as f, MARCReader(f) as reader:
+    print(len(reader))                       # number of records
+    record = reader[0]                       # a pymarc.Record
 
-    # Search returns list of record indices
-    indices = reader.search("245$a", "music")
-
-    # Use get_record() to retrieve records by index
-    for idx in indices[:5]:
-        record = reader.get_record(idx)
-        print(record['245']['a'])
+    reader.lookup("001", "991050362219706532")   # exact match     -> [12345]
+    reader.search("245$a", "music")              # substring match -> [3, 17, 42, ...]
 #+end_src
 
-* Core Workflow
+Both queries return record positions; use ~reader[i]~ to get the records.
 
-1. *Open* file with ~MARCReader(fp)~
-2. *Register* indexes with ~.add_index()~
-3. *Build* with ~.build_index(charset=...)~
-4. *Search* with ~.search()~ or iterate with ~for record in reader~
+* Concepts
+
+** Field specs
+
+A 3-character tag, optionally followed by ~$~ and one subfield code:
+~"001"~, ~"008"~, ~"245$a"~, ~"650$a"~. A bare data-field tag such as ~"245"~ means the whole
+field (indicators and subfield delimiters included). Invalid specs raise ~ValueError~.
+
+Repeating fields and subfields are handled: every occurrence is checked.
+
+** Two kinds of query
+
+| Method                    | Matches when an occurrence of the field...           | Speed it up with              |
+|---------------------------+------------------------------------------------------+-------------------------------|
+| ~lookup(spec, value)~     | equals ~value~ exactly (case-sensitive)              | ~add_index(spec, kind="exact")~ |
+| ~search(spec, text)~      | contains ~text~, ignoring case                       | ~add_index(spec, kind="contains")~ |
+
+The method decides what matches; an index only decides how fast. Every query works without an
+index (by scanning every record), and adding or removing an index never changes its results.
+
+#+begin_src python
+reader.add_index("001", kind="exact")       # dict: value -> record positions
+reader.add_index("245$a", kind="contains")  # 8-byte bitmask per record, used as a prefilter
+
+reader.lookup("001", "991050362219706532")  # -> [12345]
+reader.search("001", "9910503")             # -> every 001 containing those digits
+#+end_src
+
+Indexes are built together, in one pass over the file, on the first query (or call
+~build_index()~ to do it up front). A field can have both kinds.
+
+** Text matching
+
+~search()~ ignores case and Unicode normalisation: ~"études"~ matches ~"Études"~ whether the
+file stores ~É~ precomposed or as ~E~ + combining accent. Records are decoded according to
+leader/09 (UTF-8 or MARC-8), as pymarc does; pass ~force_utf8=True~ to always use UTF-8.
 
 * Examples
 
-** Basic Search
+** Find duplicate control numbers
 
 #+begin_src python
-with open("records.mrc", "rb") as f:
-    reader = MARCReader(f).add_index("title", "245$a").build_index()
+with open("records.mrc", "rb") as f, MARCReader(f) as reader:
+    ids = reader.add_index("001", kind="exact").get_index("001")
+    duplicates = {value: positions for value, positions in ids.items() if len(positions) > 1}
 
-    # Search returns list of matching record indices
-    indices = reader.search("245$a", "music")
-    print(f"Found {len(indices)} matching records")
-
-    # Retrieve each record by index
-    for idx in indices[:5]:
-        record = reader.get_record(idx)
-        print(f"Record {idx}: {record['245']['a']}")
+    print(f"{len(duplicates)} duplicated 001 values")
+    for value, positions in list(duplicates.items())[:3]:
+        titles = [reader[i]["245"]["a"] for i in positions]
+        print(value, titles)
 #+end_src
 
-** Subject Analysis
+** Find records with an OCLC number
+
+#+begin_src python
+with open("records.mrc", "rb") as f, MARCReader(f) as reader:
+    reader.add_index("035$a", kind="contains")
+
+    positions = reader.search("035$a", "(OCoLC)")
+    print(f"{len(positions)} of {len(reader)} records have an OCLC number")
+
+    record = reader[positions[0]]
+    print(*record.get_fields("035"), sep="\n")
+#+end_src
+
+** Several searches on one reader
+
+#+begin_src python
+with open("records.mrc", "rb") as f, MARCReader(f) as reader:
+    reader.add_index("245$a", kind="contains")
+    reader.add_index("650$a", kind="contains")
+
+    titles = set(reader.search("245$a", "history"))
+    subjects = set(reader.search("650$a", "music"))
+
+    for i in sorted(titles & subjects)[:5]:
+        print(reader[i]["245"]["a"])
+#+end_src
+
+** Count subject headings
+
+~foreach()~ calls a function once per record with the requested fields, without keeping
+anything in memory.
 
 #+begin_src python
 from collections import Counter
 
-subject_counts = Counter()
+subjects = Counter()
 
 def count_subjects(fields):
-    for subject in fields.get("650$a", []):
-        subject_counts[subject.strip()] += 1
+    for subject in fields["650$a"]:
+        subjects[subject.rstrip(" .")] += 1
 
-with open("records.mrc", "rb") as f:
-    reader = MARCReader(f)
+with open("records.mrc", "rb") as f, MARCReader(f) as reader:
     reader.foreach(["650$a"], count_subjects)
 
-    print(f"Analyzed {len(reader):,} records")
-    print(f"Unique subjects: {len(subject_counts)}\n")
-
-    for subject, count in subject_counts.most_common(10):
-        print(f"{count:6d}  {subject}")
+for subject, count in subjects.most_common(10):
+    print(f"{count:6d}  {subject}")
 #+end_src
 
-** Duplicate Detection
+** Publication years from 008, falling back to 264$c
 
 #+begin_src python
-with open("records.mrc", "rb") as f:
-    reader = MARCReader(f).add_index("control_num", "001", mode="map").build_index()
-
-    # Map index: values to lists of record indices
-    id_index = reader.get_index("control_num")
-    duplicates = {id_: idxs for id_, idxs in id_index.items() if len(idxs) > 1}
-
-    print(f"Found {len(duplicates)} duplicate IDs\n")
-    for id_, indices in list(duplicates.items())[:3]:
-        print(f"ID '{id_}' appears in {len(indices)} records:")
-        # Retrieve each duplicate record by index
-        for idx in indices[:3]:
-            record = reader.get_record(idx)
-            print(f"  Record {idx}: {record['245']['a']}")
-#+end_src
-
-** Multi-Field Year Extraction
-
-#+begin_src python
-from collections import Counter
 import re
+from collections import Counter
 
 years = Counter()
-source = Counter()
 
 def extract_year(fields):
-    year = None
-    # Try 008 first
-    if "008" in fields and fields["008"]:
-        field_008 = fields["008"][0]
-        if len(field_008) >= 11:
-            year = field_008[7:11]
-            if year.isdigit():
-                source['008'] += 1
-    # Fall back to 264$c
-    if year is None and "264$c" in fields and fields["264$c"]:
-        match = re.search(r'(19|20)\d{2}', fields["264$c"][0])
-        if match:
-            year = match.group(0)
-            source['264$c'] += 1
+    date = fields["008"][0][7:11] if fields["008"] else ""
+    if not date.isdigit() and fields["264$c"]:
+        match = re.search(r"\d{4}", fields["264$c"][0])
+        date = match.group(0) if match else ""
+    if date.isdigit():
+        years[date] += 1
 
-    if year and year.isdigit():
-        years[year] += 1
-
-with open("records.mrc", "rb") as f:
-    reader = MARCReader(f)
+with open("records.mrc", "rb") as f, MARCReader(f) as reader:
     reader.foreach(["008", "264$c"], extract_year)
 
-    print(f"Total years: {sum(years.values()):,}")
-    print(f"Sources: {source}")
-    print("\nTop 10 years:")
-    for year, count in years.most_common(10):
-        print(f"{year}: {count:6d}")
+print(years.most_common(10))
 #+end_src
 
-** Finding OCLC Numbers
+** All values of a field
+
+~get_all_values()~ returns one list per record (empty when the field is absent).
 
 #+begin_src python
-with open("records.mrc", "rb") as f:
-    # Search for OCLC numbers in 035$a (System Control Number)
-    reader = MARCReader(f).add_index("sys_control", "035$a").build_index()
+with open("records.mrc", "rb") as f, MARCReader(f) as reader:
+    isbns = reader.get_all_values("020$a")      # [["9780..."], [], ["9781...", "9782..."], ...]
 
-    # Search returns indices of records with OCLC numbers
-    indices = reader.search("035$a", "oc")
-    print(f"Found {len(indices)} records with OCLC numbers")
-
-    # Show first few OCLC records
-    for idx in indices[:5]:
-        record = reader.get_record(idx)
-        print(f"Record {idx}: {record['035']['a']}")
-#+end_src
-
-** Reuse reader for multiple searches
-
-#+begin_src python
-with open("records.mrc", "rb") as f:
-    reader = (MARCReader(f)
-        .add_index("title", "245$a")
-        .add_index("author", "100$a")
-        .add_index("subject", "650$a")
-        .build_index())
-
-    # Each search returns list of record indices
-    title_indices = reader.search("245$a", "history")
-    author_indices = reader.search("100$a", "smith")
-    subject_indices = reader.search("650$a", "music")
-
-    print(f"Found {len(title_indices)} titles with 'history'")
-    print(f"Found {len(author_indices)} authors named 'smith'")
-    print(f"Found {len(subject_indices)} subjects about 'music'")
-
-    # Retrieve records from any search result
-    for idx in title_indices[:5]:
-        record = reader.get_record(idx)
-        print(f"  {record['245']['a']}")
-#+end_src
-
-** Extract All Field Values
-
-#+begin_src python
-from collections import Counter
-from itertools import chain
-
-with open(\"records.mrc\", \"rb\") as f:
-    reader = MARCReader(f).build_index()
-
-    # Get all titles - returns list of lists (one per record)
-    all_titles = reader.get_all_values(\"245$a\")
-    print(f\"Total records: {len(all_titles)}\")
-    records_with_titles = sum(1 for titles in all_titles if titles)
-    print(f\"Records with titles: {records_with_titles}\")
-
-    # Get all subject headings (repeating field)
-    all_subjects = reader.get_all_values(\"650$a\")
-
-    # Find records with multiple subjects
-    multi_subject_records = [(i, subs) for i, subs in enumerate(all_subjects) if len(subs) > 3]
-    print(f\"\\nRecords with >3 subjects: {len(multi_subject_records)}\")
-
-    # Flatten and count all subjects
-    flattened_subjects = list(chain.from_iterable(all_subjects))
-    subject_counts = Counter(flattened_subjects)
-    print(f\"Total subject entries: {len(flattened_subjects)}\")
-    print(f\"Unique subjects: {len(subject_counts)}\")
-    print(\"\\nTop 10 subjects:\")
-    for subject, count in subject_counts.most_common(10):
-        print(f\"{count:6d}  {subject}\")
-
-    # Find records missing ISBNs
-    all_isbns = reader.get_all_values(\"020$a\")
-    records_without_isbn = sum(1 for isbns in all_isbns if not isbns)
-    print(f\"\\nRecords without ISBN: {records_without_isbn}\")
+    missing = [i for i, values in enumerate(isbns) if not values]
+    print(f"{len(missing)} records have no ISBN")
 #+end_src
 
 * Development
 
-** Building from Source
-
-For development, you need to rebuild the Cython extension after modifying ~reader.pyx~:
-
 #+begin_src bash
-# Initial setup
-uv pip install -e .
-
-# After modifying reader.pyx, rebuild the extension
-uv run python setup.py build_ext --inplace
+uv sync                                       # install with dev dependencies
+uv run python setup.py build_ext --inplace    # rebuild after editing reader.pyx
+uv run pytest                                 # tests (generated sample data)
 #+end_src
 
-The ~--inplace~ flag puts the compiled ~.so~ file directly in the source tree, so your editable install picks it up immediately.
+The test suite generates its own sample records. ~tests/test_smoke_large_file.py~ also runs
+against a real file if one is available: set ~FASTMARC_LARGE_FILE=/path/to/file.mrc~.
 
-* Documentation
-- [[file:API.org][API.org]] - Complete API reference
-
-
+See [[file:API.org][API.org]] for the full API reference.

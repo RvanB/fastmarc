@@ -1,0 +1,134 @@
+"""lookup() / search() semantics, and that indexes never change results."""
+
+import pytest
+
+from fastmarc import MARCReader
+
+QUERIES = [
+    ("035$a", "(OCoLC)"),
+    ("035$a", "ocm222"),
+    ("245$a", "music"),
+    ("245$a", "MUSIC"),
+    ("245$a", "6789"),          # digits 6-9 used to hit an overflowing 32-bit shift
+    ("245$a", "2nd ed."),       # punctuation
+    ("245$a", "[microform]"),
+    ("245$a", "café"),          # matches NFD UTF-8 and MARC-8 records
+    ("650$a", "history"),
+    ("650$a", "ÉTUDES"),        # non-ASCII case folding
+    ("650$a", "theory"),
+    ("001", "rec"),
+    ("001", "zzz"),
+]
+
+
+def test_search_checks_every_occurrence_of_a_repeated_field(reader):
+    # Regression: only the first 035 used to be checked.
+    assert reader.search("035$a", "ocm222") == [1]
+    assert reader.search("650$a", "theory") == [2]
+
+
+def test_search_is_case_insensitive_substring(reader):
+    assert reader.search("245$a", "MUSIC") == [0, 2]
+    assert reader.search("001", "rec") == [0, 1, 2, 3, 4, 5]
+
+
+def test_search_normalises_unicode_and_decodes_marc8(reader):
+    assert reader.search("245$a", "café") == [4, 5]
+    assert reader.search("650$a", "ÉTUDES") == [4]
+
+
+def test_lookup_is_exact(reader):
+    assert reader.lookup("001", "rec0") == [0, 4]
+    assert reader.lookup("001", "rec") == []
+    assert reader.lookup("650$a", "Music") == [0, 2]
+    assert reader.lookup("650$a", "music") == []
+
+
+@pytest.mark.parametrize("charset", [None, "0123456789", "aeiou", "abcdefghijklmnopqrstuvwxyz0123456789()"])
+def test_contains_index_never_changes_search_results(open_reader, charset):
+    plain = open_reader()
+    indexed = open_reader()
+    for spec in {spec for spec, _ in QUERIES}:
+        indexed.add_index(spec, kind="contains", charset=charset)
+    for spec, text in QUERIES:
+        assert indexed.search(spec, text) == plain.search(spec, text), (spec, text)
+
+
+def test_exact_index_never_changes_lookup_results(open_reader):
+    plain = open_reader()
+    indexed = open_reader()
+    for spec in ("001", "035$a", "650$a"):
+        indexed.add_index(spec, kind="exact")
+    for spec, value in [("001", "rec0"), ("001", "ocm123456"), ("035$a", "(OCoLC)ocm222"),
+                        ("650$a", "Music"), ("650$a", "Études"), ("001", "missing")]:
+        assert indexed.lookup(spec, value) == plain.lookup(spec, value), (spec, value)
+
+
+def test_exact_index_does_not_affect_search(open_reader):
+    reader = open_reader().add_index("001", kind="exact")
+    assert reader.search("001", "rec") == [0, 1, 2, 3, 4, 5]
+
+
+def test_readers_with_different_charsets_are_independent(open_reader):
+    # Regression: the charset table used to be a module global shared by all readers.
+    a = open_reader().add_index("245$a", kind="contains")
+    expected = a.search("245$a", "music")
+    open_reader().add_index("245$a", kind="contains", charset="xyz").build_index()
+    assert a.search("245$a", "music") == expected == [0, 2]
+
+
+def test_indexes_can_be_added_after_building(reader):
+    reader.add_index("001", kind="exact").build_index()
+    reader.add_index("245$a", kind="contains")
+    assert reader.search("245$a", "physics") == [1]
+    assert reader.lookup("001", "rec1") == [1]
+
+
+def test_get_index_returns_exact_map(reader):
+    index = reader.add_index("001", kind="exact").get_index("001")
+    assert index["rec0"] == [0, 4]
+    assert index["ocm123456"] == [6]
+
+
+def test_get_index_errors(reader):
+    reader.add_index("245$a", kind="contains")
+    with pytest.raises(ValueError, match="'contains' index"):
+        reader.get_index("245$a")
+    with pytest.raises(ValueError, match="No index"):
+        reader.get_index("650$a")
+
+
+@pytest.mark.parametrize("spec", ["245", "245a", "245$", "245$ab", "24$a", "001$a", " 245$a", "245$A"])
+def test_invalid_field_specs_are_rejected(reader, spec):
+    if spec == "245":
+        reader.search(spec, "x")  # valid: whole field
+        return
+    with pytest.raises(ValueError, match="Invalid field spec"):
+        reader.search(spec, "x")
+
+
+def test_add_index_requires_kind(reader):
+    with pytest.raises(TypeError):
+        reader.add_index("001")
+    with pytest.raises(ValueError, match="kind must be"):
+        reader.add_index("001", kind="map")
+
+
+def test_add_index_validation(reader):
+    reader.add_index("001", kind="exact")
+    with pytest.raises(ValueError, match="already exists"):
+        reader.add_index("001", kind="exact")
+    reader.add_index("001", kind="contains")  # both kinds on one field is fine
+    with pytest.raises(ValueError, match="charset only applies"):
+        reader.add_index("245$a", kind="exact", charset="abc")
+    with pytest.raises(ValueError, match="ASCII"):
+        reader.add_index("245$a", kind="contains", charset="é")
+    with pytest.raises(ValueError, match="maximum is 63"):
+        reader.add_index("245$a", kind="contains", charset="".join(chr(c) for c in range(33, 127)))
+
+
+def test_query_argument_validation(reader):
+    with pytest.raises(ValueError, match="must not be empty"):
+        reader.search("245$a", "")
+    with pytest.raises(TypeError):
+        reader.lookup("001", 123)
