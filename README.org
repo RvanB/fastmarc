@@ -1,11 +1,12 @@
 #+TITLE: fastmarc
 #+OPTIONS: toc:nil num:nil
 
-Fast random access, lookup and search over binary MARC (ISO 2709) files.
+Fast random access, lookup and search over binary MARC (ISO 2709) and UTF-8 MARCXML files.
 Records come back as ~pymarc.Record~ objects, so existing pymarc code keeps working.
 
-- *Instant record access*: the file is memory-mapped and records are located by their
-  length prefix, without parsing. ~len(reader)~ and ~reader[i]~ are immediate.
+- *Random record access*: the file is memory-mapped when possible. Binary records are
+  located by length prefix, and XML records by scanning tags and namespace declarations.
+  Once the reader is open, ~len(reader)~ and ~reader[i]~ use the record offset table.
 - *Exact lookup and substring search* on any field, with optional indexes that make them fast.
 - *Bulk field extraction* (~get_all_values~, ~foreach~) without building pymarc objects.
 
@@ -31,6 +32,21 @@ with open("records.mrc", "rb") as f, MARCReader(f) as reader:
 #+end_src
 
 Both queries return record positions; use ~reader[i]~ to get the records.
+
+For MARCXML, use the same methods on ~MARCXMLReader~.
+
+#+begin_src python
+from fastmarc import MARCXMLReader
+
+with open("records.xml", "rb") as f, MARCXMLReader(f) as reader:
+    reader.add_index("001", kind="exact")
+    positions = reader.lookup("001", "991050362219706532")
+    print(reader.get_all_values("955$b"))
+#+end_src
+
+Open well-formed UTF-8 MARCXML without a DTD. The scanner supports default namespaces
+and namespace prefixes. Pass ~allow_unnamespaced=True~ for exports that omit the
+MARCXML namespace.
 
 * Concepts
 
@@ -82,8 +98,8 @@ reader.search("245$a", "Music", ignore_case=False)      # "Music", not "music"
 
 A ~contains~ index works with every combination of options.
 
-Records are decoded according to leader/09 (UTF-8 or MARC-8), as pymarc does; pass
-~force_utf8=True~ to always use UTF-8.
+Binary records are decoded according to leader/09 (UTF-8 or MARC-8), as pymarc does.
+Pass ~force_utf8=True~ to ~MARCReader~ to always use UTF-8.
 
 * Examples
 
@@ -192,5 +208,6 @@ uv run pytest                                 # tests (generated sample data)
 
 The test suite generates its own sample records. ~tests/test_smoke_large_file.py~ also runs
 against a real file if one is available: set ~FASTMARC_LARGE_FILE=/path/to/file.mrc~.
+Set ~FASTMARC_XML_CORPUS=/path/to/data~ to compare MARCXML fixtures with pymarc.
 
 See [[file:API.org][API.org]] for the full API reference.

@@ -1,7 +1,7 @@
 [project]
 name = "fastmarc"
 version = "0.2.0"
-description = "Fast random access, lookup and search over binary MARC files, returning pymarc records"
+description = "Fast random access, lookup and search over binary MARC and MARCXML files"
 readme = { file = "README.org", content-type = "text/plain" }
 requires-python = ">=3.12"
 dependencies = ["pymarc>=5.1"]

@@ -7,8 +7,8 @@ import pymarc
 
 KINDS: tuple[Literal["exact"], Literal["contains"]]
 
-class MARCReader:
-    """Random-access reader for a binary MARC file.
+class _Reader:
+    """Random-access MARC reader with optional field indexes.
 
     Records are located when the reader is created, so len(), reader[i],
     iteration, lookup() and search() work immediately. Indexes are optional
@@ -21,18 +21,6 @@ class MARCReader:
 
     @property
     def fp(self) -> BinaryIO: ...
-    def __init__(self, fp: BinaryIO, *, force_utf8: bool = False) -> None:
-        """
-        Args:
-            fp: File object opened in binary mode. Real files are memory-mapped;
-                other file-like objects (e.g. io.BytesIO) are read into memory.
-            force_utf8: Decode every record as UTF-8, ignoring leader/09.
-
-        Raises:
-            ValueError: The data is not a sequence of MARC records (bytes that
-                are not whitespace padding follow the last valid record).
-            TypeError: fp is opened in text mode.
-        """
     def close(self) -> None:
         """Release the memory map and buffers. Safe to call more than once."""
     def __enter__(self) -> Self: ...
@@ -106,3 +94,27 @@ class MARCReader:
         fn: Callable[[dict[str, list[str]]], object],
     ) -> None:
         """Call fn({field_spec: [values]}) once per record, in file order."""
+
+
+class MARCReader(_Reader):
+    """Random-access reader for binary MARC (ISO 2709)."""
+
+    def __init__(self, fp: BinaryIO, *, force_utf8: bool = False) -> None:
+        """
+        Args:
+            fp: File object opened in binary mode. Real files are memory-mapped;
+                other file-like objects (e.g. io.BytesIO) are read into memory.
+            force_utf8: Decode every record as UTF-8, ignoring leader/09.
+
+        Raises:
+            ValueError: The data is not a sequence of MARC records (bytes that
+                are not whitespace padding follow the last valid record).
+            TypeError: fp is opened in text mode.
+        """
+
+
+class MARCXMLReader(_Reader):
+    """Random-access reader for well-formed UTF-8 MARCXML."""
+
+    def __init__(self, fp: BinaryIO, *, allow_unnamespaced: bool = False) -> None:
+        """Open a binary XML stream with optional support for unnamespaced exports."""

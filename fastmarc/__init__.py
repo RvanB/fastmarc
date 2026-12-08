@@ -1,3 +1,3 @@
-from .reader import MARCReader
+from .reader import MARCReader, MARCXMLReader
 
-__all__ = ["MARCReader"]
+__all__ = ["MARCReader", "MARCXMLReader"]

@@ -1,5 +1,5 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, initializedcheck=False
-"""Fast, index-backed access to binary MARC (ISO 2709) files."""
+"""Fast, index-backed access to ISO 2709 and MARCXML files."""
 
 import io
 import mmap
@@ -9,6 +9,9 @@ import unicodedata
 
 import pymarc
 from pymarc.marc8 import marc8_to_unicode
+from xml.etree import ElementTree as ET
+
+from . import _xmlscan
 
 from libc.stdlib cimport calloc, realloc, free
 from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t
@@ -201,11 +204,19 @@ cdef inline bint _plain_ascii(const unsigned char* p, Py_ssize_t n) noexcept nog
     return 1
 
 
-cdef str _decode(bytes raw, bint utf8):
+cdef str _decode(bytes raw, bint utf8, bint whole_field=False):
     if utf8:
         return raw.decode("utf-8", "replace")
     if _plain_ascii(raw, len(raw)):
         return raw.decode("ascii")
+    if whole_field and b"\x1f" in raw:
+        # MARC-8 text decoding drops control characters. Decode each subfield
+        # separately so its delimiter and code retain their structural meaning.
+        prefix, *subfields = raw.split(b"\x1f")
+        return _decode(prefix, False) + "".join(
+            "\x1f" + sub[:1].decode("ascii", "replace") + _decode(sub[1:], False)
+            for sub in subfields
+        )
     return marc8_to_unicode(raw)
 
 
@@ -336,75 +347,49 @@ cdef inline bint _is_padding(unsigned char ch) noexcept nogil:
     return ch == 0 or ch == 0x1A or ch == 9 or ch == 10 or ch == 13 or ch == 32
 
 
-cdef class MARCReader:
-    """Random-access reader for a binary MARC file.
+cdef inline void _append_hit(dict index, str value, Py_ssize_t position):
+    cdef list hits = index.get(value)
+    if hits is None:
+        index[value] = [position]
+    elif hits[len(hits) - 1] != position:
+        hits.append(position)
 
-    Records are located when the reader is created, so ``len()``, ``reader[i]``,
-    iteration, ``lookup()`` and ``search()`` work immediately. Indexes are optional
-    and only make ``lookup()`` / ``search()`` faster; they never change results.
-    """
 
+cdef inline uint64_t _text_mask(_ContainsIndex index, str value):
+    cdef bytes folded = _fold(value).encode("utf-8")
+    cdef uint64_t mask = index.mask_of(folded, len(folded))
+    folded = _fold(value, True, True).encode("utf-8")
+    return mask | index.mask_of(folded, len(folded))
+
+
+cdef class _Reader:
     cdef readonly object fp
-    cdef object _buf                     # mmap.mmap or bytes; None once closed
-    cdef const unsigned char[:] _view
-    cdef Py_ssize_t* _offsets
-    cdef int* _lengths
+    cdef object _buf  # mmap.mmap or bytes
     cdef Py_ssize_t _n
-    cdef Py_ssize_t _cap
-    cdef bint _force_utf8
+    cdef dict _exact
+    cdef dict _contains
+    cdef list _pending
 
-    cdef dict _exact                     # field_spec -> {value: [record indices]}
-    cdef dict _contains                  # field_spec -> _ContainsIndex
-    cdef list _pending                   # registered but not yet built
-
-    def __cinit__(self, *args, **kwargs):
-        self._buf = None
-        self._offsets = NULL
-        self._lengths = NULL
-        self._n = 0
-        self._cap = 0
-
-    def __init__(self, fp, *, bint force_utf8=False):
-        """
-        Args:
-            fp: File object opened in binary mode. Real files are memory-mapped;
-                other file-like objects (e.g. io.BytesIO) are read into memory.
-            force_utf8: Decode every record as UTF-8, ignoring leader position 9
-                (same meaning as in pymarc).
-        """
+    cdef void _open(self, object fp) except *:
         self.fp = fp
-        self._force_utf8 = force_utf8
         self._exact = {}
         self._contains = {}
         self._pending = []
         self._buf = _load(fp)
-        self._view = self._buf
-        self._scan()
-
-    # ------------------------------------------------------------------ lifecycle
 
     def close(self):
         """Release the memory map and buffers. Safe to call more than once."""
-        self._view = None  # release the buffer export before closing the mmap
+        self._release_records()
         if isinstance(self._buf, mmap.mmap):
             self._buf.close()
         self._buf = None
-        free(self._offsets)
-        free(self._lengths)
-        self._offsets = NULL
-        self._lengths = NULL
         self._n = 0
-        self._cap = 0
         self._exact = {}
         self._contains = {}
         self._pending = []
 
-    def __dealloc__(self):
-        self._view = None
-        if isinstance(self._buf, mmap.mmap):
-            self._buf.close()
-        free(self._offsets)
-        free(self._lengths)
+    cdef void _release_records(self) noexcept:
+        pass
 
     def __enter__(self):
         return self
@@ -414,106 +399,25 @@ cdef class MARCReader:
 
     cdef inline void _check_open(self) except *:
         if self._buf is None:
-            raise ValueError("I/O operation on closed MARCReader")
-
-    # ------------------------------------------------------------- record table
-
-    cdef void _append(self, Py_ssize_t pos, int length) except *:
-        cdef Py_ssize_t new_cap
-        cdef void* p
-        if self._n >= self._cap:
-            new_cap = self._cap * 2 if self._cap else 4096
-            p = realloc(self._offsets, <size_t> new_cap * sizeof(Py_ssize_t))
-            if p == NULL:
-                raise MemoryError("Unable to allocate record offsets")
-            self._offsets = <Py_ssize_t*> p
-            p = realloc(self._lengths, <size_t> new_cap * sizeof(int))
-            if p == NULL:
-                raise MemoryError("Unable to allocate record lengths")
-            self._lengths = <int*> p
-            self._cap = new_cap
-        self._offsets[self._n] = pos
-        self._lengths[self._n] = length
-        self._n += 1
-
-    cdef void _scan(self) except *:
-        """Record the offset and length of every record (reads 5 bytes per record)."""
-        cdef const unsigned char[:] v = self._view
-        cdef Py_ssize_t size = v.shape[0]
-        cdef Py_ssize_t i = 0, j, length
-        while i + 5 <= size and _digits(&v[i], 5):
-            length = _atoi(&v[i], 5)
-            if length < LEADER_LEN or i + length > size:
-                break
-            self._append(i, <int> length)
-            i += length
-        for j in range(i, size):
-            if not _is_padding(v[j]):
-                raise ValueError(
-                    f"Malformed MARC data at byte {i} (after record {self._n}): "
-                    f"expected a 5-digit record length"
-                )
-
-    cdef inline const unsigned char* _rec(self, Py_ssize_t i) noexcept nogil:
-        return &self._view[self._offsets[i]]
-
-    cdef inline bint _is_utf8(self, Py_ssize_t i) noexcept nogil:
-        return self._force_utf8 or (self._lengths[i] > 9 and self._view[self._offsets[i] + 9] == 97)
+            raise ValueError(f"I/O operation on closed {type(self).__name__}")
 
     cdef object _record(self, Py_ssize_t i):
-        self._check_open()
-        cdef Py_ssize_t p = self._offsets[i]
-        return pymarc.Record(data=self._buf[p:p + self._lengths[i]], force_utf8=self._force_utf8)
+        raise NotImplementedError
 
     cdef list _values(self, Py_ssize_t i, const unsigned char* tag, unsigned char code):
-        self._check_open()  # a foreach() callback may have closed the reader
-        cdef bint utf8 = self._is_utf8(i)
-        return [_decode(raw, utf8) for raw in _occurrences(self._rec(i), self._lengths[i], tag, code)]
+        raise NotImplementedError
 
-    cdef uint64_t _folded_mask(self, Py_ssize_t i, const unsigned char* tag, unsigned char code,
-                               _ContainsIndex cidx) except? 0:
-        """Mask of the characters of every occurrence, folded with and without diacritics.
+    cdef void _build_indexes(self, list exact, list contains) except *:
+        raise NotImplementedError
 
-        Covering both forms keeps one index valid for every search() option.
-        """
-        cdef _OccIter it
-        cdef const unsigned char* p
-        cdef Py_ssize_t n
-        cdef uint64_t m = 0
-        cdef bytes folded
-        cdef str value
-        _occ_init(&it, self._rec(i), self._lengths[i], tag, code)
-        while _occ_next(&it, &p, &n):
-            if _plain_ascii(p, n):
-                m |= cidx.mask_of(p, n)  # the charmap already ignores ASCII case
-            else:
-                value = _decode(<bytes> p[:n], self._is_utf8(i))
-                for folded in (_fold(value).encode("utf-8"), _fold(value, True, True).encode("utf-8")):
-                    m |= cidx.mask_of(folded, len(folded))
-        return m
+    cdef dict _record_values(self, Py_ssize_t i, list specs):
+        return {spec: self._values(i, tag, code) for spec, tag, code in specs}
 
     cdef bint _folded_contains(self, Py_ssize_t i, const unsigned char* tag, unsigned char code,
                                str folded, bytes needle, bint ignore_case,
                                bint ignore_diacritics) except -1:
-        """True if _fold() of some occurrence, with the given options, contains `folded`.
-
-        `needle` is `folded` as ASCII bytes, or None if `folded` is not ASCII.
-        """
-        cdef _OccIter it
-        cdef const unsigned char* p
-        cdef Py_ssize_t n
-        _occ_init(&it, self._rec(i), self._lengths[i], tag, code)
-        while _occ_next(&it, &p, &n):
-            if _plain_ascii(p, n):
-                # Folding plain ASCII at most lowercases it, and it can never contain
-                # a non-ASCII query.
-                if needle is not None and _memmem(p, n, needle, len(needle), ignore_case):
-                    return 1
-            elif folded in _fold(_decode(<bytes> p[:n], self._is_utf8(i)), ignore_case, ignore_diacritics):
-                return 1
-        return 0
-
-    # ----------------------------------------------------------- record access
+        return any(folded in _fold(value, ignore_case, ignore_diacritics)
+                   for value in self._values(i, tag, code))
 
     def __len__(self):
         return self._n
@@ -537,10 +441,6 @@ cdef class MARCReader:
         cdef Py_ssize_t i
         for i in range(self._n):
             yield self._record(i)
-
-    def get_seek_map(self):
-        """Return the byte offset of every record."""
-        return [self._offsets[i] for i in range(self._n)]
 
     # ---------------------------------------------------------------- indexing
 
@@ -580,12 +480,6 @@ cdef class MARCReader:
     cdef void _ensure_built(self) except *:
         cdef list exact = []      # (spec, tag, code, dict)
         cdef list contains = []   # (spec, tag, code, _ContainsIndex)
-        cdef Py_ssize_t i
-        cdef const unsigned char* rec
-        cdef _ContainsIndex cidx
-        cdef bytes tag
-        cdef dict d
-        cdef bint utf8
         if not self._pending:
             return
         for spec, kind, charset in self._pending:
@@ -595,20 +489,7 @@ cdef class MARCReader:
             else:
                 contains.append((spec, tag, code, _ContainsIndex(self._n, charset)))
 
-        for i in range(self._n):
-            rec = self._rec(i)
-            for spec, tag, code, cidx in contains:
-                cidx.put(i, self._folded_mask(i, tag, code, cidx))
-            if exact:
-                utf8 = self._is_utf8(i)
-                for spec, tag, code, d in exact:
-                    for raw in _occurrences(rec, self._lengths[i], tag, code):
-                        value = _decode(raw, utf8)
-                        hits = d.get(value)
-                        if hits is None:
-                            d[value] = [i]
-                        elif hits[len(hits) - 1] != i:  # count a record once per value
-                            hits.append(i)
+        self._build_indexes(exact, contains)
 
         for spec, tag, code, d in exact:
             self._exact[spec] = d
@@ -714,4 +595,326 @@ cdef class MARCReader:
         specs = [(spec,) + _parse_spec(spec) for spec in field_specs]
         cdef Py_ssize_t i
         for i in range(self._n):
-            fn({spec: self._values(i, tag, code) for spec, tag, code in specs})
+            fn(self._record_values(i, specs))
+
+
+cdef class MARCReader(_Reader):
+    """Random-access reader for a binary MARC (ISO 2709) file."""
+
+    cdef const unsigned char[:] _view
+    cdef Py_ssize_t* _offsets
+    cdef int* _lengths
+    cdef Py_ssize_t _cap
+    cdef bint _force_utf8
+
+    def __init__(self, fp, *, bint force_utf8=False):
+        """Open a binary stream. force_utf8 overrides leader position 09."""
+        self._open(fp)
+        try:
+            self._force_utf8 = force_utf8
+            self._view = self._buf
+            self._scan()
+        except BaseException:
+            self.close()
+            raise
+
+    cdef void _release_records(self) noexcept:
+        self._view = None
+        free(self._offsets)
+        free(self._lengths)
+        self._offsets = NULL
+        self._lengths = NULL
+        self._cap = 0
+
+    def __dealloc__(self):
+        free(self._offsets)
+        free(self._lengths)
+
+    # ------------------------------------------------------------- record table
+
+    cdef void _append(self, Py_ssize_t pos, int length) except *:
+        cdef Py_ssize_t new_cap
+        cdef void* p
+        if self._n >= self._cap:
+            new_cap = self._cap * 2 if self._cap else 4096
+            p = realloc(self._offsets, <size_t> new_cap * sizeof(Py_ssize_t))
+            if p == NULL:
+                raise MemoryError("Unable to allocate record offsets")
+            self._offsets = <Py_ssize_t*> p
+            p = realloc(self._lengths, <size_t> new_cap * sizeof(int))
+            if p == NULL:
+                raise MemoryError("Unable to allocate record lengths")
+            self._lengths = <int*> p
+            self._cap = new_cap
+        self._offsets[self._n] = pos
+        self._lengths[self._n] = length
+        self._n += 1
+
+    cdef void _scan(self) except *:
+        """Record the offset and length of every record (reads 5 bytes per record)."""
+        cdef const unsigned char[:] v = self._view
+        cdef Py_ssize_t size = v.shape[0]
+        cdef Py_ssize_t i = 0, j, length
+        while i + 5 <= size and _digits(&v[i], 5):
+            length = _atoi(&v[i], 5)
+            if length < LEADER_LEN or i + length > size:
+                break
+            self._append(i, <int> length)
+            i += length
+        for j in range(i, size):
+            if not _is_padding(v[j]):
+                raise ValueError(
+                    f"Malformed MARC data at byte {i} (after record {self._n}): "
+                    f"expected a 5-digit record length"
+                )
+
+    cdef inline const unsigned char* _rec(self, Py_ssize_t i) noexcept nogil:
+        return &self._view[self._offsets[i]]
+
+    cdef inline bint _is_utf8(self, Py_ssize_t i) noexcept nogil:
+        return self._force_utf8 or (self._lengths[i] > 9 and self._view[self._offsets[i] + 9] == 97)
+
+    cdef object _record(self, Py_ssize_t i):
+        self._check_open()
+        cdef Py_ssize_t p = self._offsets[i]
+        return pymarc.Record(data=self._buf[p:p + self._lengths[i]], force_utf8=self._force_utf8)
+
+    cdef list _values(self, Py_ssize_t i, const unsigned char* tag, unsigned char code):
+        self._check_open()  # a foreach() callback may have closed the reader
+        cdef bint utf8 = self._is_utf8(i)
+        return [_decode(raw, utf8, code == 0)
+                for raw in _occurrences(self._rec(i), self._lengths[i], tag, code)]
+
+    cdef uint64_t _folded_mask(self, Py_ssize_t i, const unsigned char* tag, unsigned char code,
+                               _ContainsIndex cidx) except? 0:
+        """Mask of the characters of every occurrence, folded with and without diacritics.
+
+        Covering both forms keeps one index valid for every search() option.
+        """
+        cdef _OccIter it
+        cdef const unsigned char* p
+        cdef Py_ssize_t n
+        cdef uint64_t m = 0
+        cdef str value
+        _occ_init(&it, self._rec(i), self._lengths[i], tag, code)
+        while _occ_next(&it, &p, &n):
+            if _plain_ascii(p, n):
+                m |= cidx.mask_of(p, n)  # the charmap already ignores ASCII case
+            else:
+                value = _decode(<bytes> p[:n], self._is_utf8(i), code == 0)
+                m |= _text_mask(cidx, value)
+        return m
+
+    cdef bint _folded_contains(self, Py_ssize_t i, const unsigned char* tag, unsigned char code,
+                               str folded, bytes needle, bint ignore_case,
+                               bint ignore_diacritics) except -1:
+        """True if _fold() of some occurrence, with the given options, contains `folded`.
+
+        `needle` is `folded` as ASCII bytes, or None if `folded` is not ASCII.
+        """
+        cdef _OccIter it
+        cdef const unsigned char* p
+        cdef Py_ssize_t n
+        _occ_init(&it, self._rec(i), self._lengths[i], tag, code)
+        while _occ_next(&it, &p, &n):
+            if _plain_ascii(p, n):
+                # Folding plain ASCII at most lowercases it, and it can never contain
+                # a non-ASCII query.
+                if needle is not None and _memmem(p, n, needle, len(needle), ignore_case):
+                    return 1
+            elif folded in _fold(_decode(<bytes> p[:n], self._is_utf8(i), code == 0),
+                                 ignore_case, ignore_diacritics):
+                return 1
+        return 0
+
+    # ----------------------------------------------------------- record access
+
+    def get_seek_map(self):
+        """Return the byte offset of every record."""
+        return [self._offsets[i] for i in range(self._n)]
+
+    cdef void _build_indexes(self, list exact, list contains) except *:
+        cdef Py_ssize_t i
+        cdef const unsigned char* rec
+        cdef _ContainsIndex cidx
+        cdef bytes tag
+        cdef dict d
+        cdef bint utf8
+
+        for i in range(self._n):
+            rec = self._rec(i)
+            for spec, tag, code, cidx in contains:
+                cidx.put(i, self._folded_mask(i, tag, code, cidx))
+            if exact:
+                utf8 = self._is_utf8(i)
+                for spec, tag, code, d in exact:
+                    for raw in _occurrences(rec, self._lengths[i], tag, code):
+                        _append_hit(d, _decode(raw, utf8, code == 0), i)
+
+
+# ============================================================================
+# MARCXMLReader
+# ============================================================================
+
+cdef inline str _xml_namespace(object element, Py_ssize_t local_length):
+    cdef str name = element.tag
+    return name[:len(name) - local_length]
+
+
+cdef void _append_xml_subfields(list values, object field, str subfield, str code) except *:
+    if code is None:
+        indicators = field.get("ind1", " ") + field.get("ind2", " ")
+        values.append(indicators + "".join(
+            "\x1f" + sub.attrib["code"] + (sub.text or "") for sub in field.iterfind(subfield)
+        ))
+    else:
+        values.extend(sub.text or "" for sub in field.iterfind(subfield) if sub.get("code") == code)
+
+
+cdef list _xml_values(object element, str tag, str code):
+    """Extract values directly from an XML element without building pymarc objects."""
+    cdef str namespace = _xml_namespace(element, 6)
+    cdef str control = namespace + "controlfield"
+    cdef str data = namespace + "datafield"
+    cdef str subfield = namespace + "subfield"
+    cdef list values = []
+    for field in element:
+        if field.get("tag") != tag:
+            continue
+        if field.tag == control:
+            if code is None:
+                values.append(field.text or "")
+        elif field.tag == data:
+            _append_xml_subfields(values, field, subfield, code)
+    return values
+
+
+cdef class MARCXMLReader(_Reader):
+    """Random-access reader for well-formed UTF-8 MARCXML."""
+
+    cdef tuple _xml_index  # paired byte offsets, namespace wrappers, field layout flags
+
+    def __init__(self, fp, *, bint allow_unnamespaced=False):
+        """Open a binary XML stream. Opt in to exports without a namespace."""
+        self._open(fp)
+        try:
+            if len(self._buf):
+                self._xml_index = _xmlscan.build_index(
+                    self._buf, allow_unnamespaced=allow_unnamespaced
+                )
+                self._n = len(self._xml_index[1])
+        except BaseException:
+            self.close()
+            raise
+
+    cdef void _release_records(self) noexcept:
+        self._xml_index = None
+
+    cdef object _element(self, Py_ssize_t i):
+        self._check_open()
+        try:
+            return _xmlscan.record_element(self._buf, self._xml_index, i)
+        except ET.ParseError as error:
+            raise ValueError(f"Malformed MARCXML record at position {i}: {error}") from error
+
+    cdef object _record(self, Py_ssize_t i):
+        element = self._element(i)
+        cdef str namespace = _xml_namespace(element, 6)
+        cdef str leader = namespace + "leader"
+        cdef str control = namespace + "controlfield"
+        cdef str data = namespace + "datafield"
+        cdef str subfield = namespace + "subfield"
+        record = pymarc.Record()
+        for field in element:
+            if field.tag == leader:
+                record.leader = pymarc.Leader(field.text or "")
+            elif field.tag == control:
+                record.add_field(pymarc.Field(tag=field.attrib["tag"], data=field.text or ""))
+            elif field.tag == data:
+                record.add_field(pymarc.Field(
+                    tag=field.attrib["tag"],
+                    indicators=pymarc.Indicators(field.get("ind1", " "), field.get("ind2", " ")),
+                    subfields=[pymarc.Subfield(sub.attrib["code"], sub.text or "")
+                               for sub in field.iterfind(subfield)],
+                ))
+        return record
+
+    def get_seek_map(self):
+        """Return the byte offset of every record in the source XML."""
+        if self._xml_index is None:
+            return []
+        return self._xml_index[0][::2].tolist()
+
+    cdef list _field_values(self, Py_ssize_t i, object element, bytes tag, str code):
+        if element is not None:
+            return _xml_values(element, tag.decode("ascii"), code)
+
+        # The offset scanner has verified that the direct fields in this
+        # record can be found by their literal tags, with stable namespaces.
+        cdef bint control = tag.startswith(b"00")
+        cdef bytes token = (b'<controlfield tag="' if control else b'<datafield tag="') + tag + b'"'
+        cdef bytes end_tag = b"</controlfield>" if control else b"</datafield>"
+        cdef object offsets = self._xml_index[0]
+        cdef Py_ssize_t start = offsets[2 * i], stop = offsets[2 * i + 1], end
+        cdef bytes context = self._xml_index[1][i]
+        cdef list values = []
+        while (start := self._buf.find(token, start, stop)) >= 0:
+            end = self._buf.find(end_tag, start, stop)
+            if end < 0:
+                return _xml_values(self._element(i), tag.decode("ascii"), code)
+            end += len(end_tag)
+            try:
+                field = ET.fromstring(context + self._buf[start:end] + b"</context>")[0]
+            except ET.ParseError as error:
+                raise ValueError(f"Malformed MARCXML field at record position {i}: {error}") from error
+            if control:
+                values.append(field.text or "")
+            else:
+                _append_xml_subfields(values, field, _xml_namespace(field, 9) + "subfield", code)
+            start = end
+        return values
+
+    cdef list _values(self, Py_ssize_t i, const unsigned char* tag, unsigned char code):
+        self._check_open()
+        cdef bytes tag_bytes = tag[:3]
+        cdef str subfield = chr(code) if code else None
+        if self._xml_index[2][i]:
+            return self._field_values(i, None, tag_bytes, subfield)
+        cdef object offsets = self._xml_index[0]
+        cdef Py_ssize_t start = offsets[2 * i], stop = offsets[2 * i + 1]
+        # An ASCII tag attribute must appear literally or contain a numeric
+        # character reference. A byte check can skip records with neither.
+        if (self._buf.find(b'"' + tag_bytes + b'"', start, stop) < 0
+                and self._buf.find(b"'" + tag_bytes + b"'", start, stop) < 0
+                and self._buf.find(b"&#", start, stop) < 0):
+            return []
+        return self._field_values(i, self._element(i), tag_bytes, subfield)
+
+    cdef dict _record_values(self, Py_ssize_t i, list specs):
+        self._check_open()
+        if not specs:
+            return {}
+        element = None if self._xml_index[2][i] else self._element(i)
+        return {spec: self._field_values(i, element, tag, chr(code) if code else None)
+                for spec, tag, code in specs}
+
+    cdef void _build_indexes(self, list exact, list contains) except *:
+        cdef Py_ssize_t i
+        cdef uint64_t mask
+        cdef _ContainsIndex index
+        cdef dict hits
+        exact_specs = [(tag, chr(code) if code else None, hits)
+                       for _, tag, code, hits in exact]
+        contains_specs = [(tag, chr(code) if code else None, index)
+                          for _, tag, code, index in contains]
+        for i in range(self._n):
+            self._check_open()
+            element = None if self._xml_index[2][i] else self._element(i)
+            for tag, code, hits in exact_specs:
+                for value in self._field_values(i, element, tag, code):
+                    _append_hit(hits, value, i)
+            for tag, code, index in contains_specs:
+                mask = 0
+                for value in self._field_values(i, element, tag, code):
+                    mask |= _text_mask(index, value)
+                index.put(i, mask)

@@ -1,7 +1,8 @@
 #+TITLE: fastmarc API reference
 #+OPTIONS: toc:2 num:nil
 
-Everything lives on ~fastmarc.MARCReader~. Field specs are described in the README
+~fastmarc.MARCReader~ and ~fastmarc.MARCXMLReader~ expose the same record access, query,
+indexing and bulk extraction methods. Field specs are described in the README
 ("Concepts"); every method that takes one raises ~ValueError~ for an invalid spec.
 Record positions are 0-based, in file order.
 
@@ -17,11 +18,23 @@ Locate every record in ~fp~. Real files are memory-mapped; other binary file-lik
 Raises ~ValueError~ if anything other than whitespace padding follows the last valid record
 (truncated or non-MARC data), and ~TypeError~ if ~fp~ is in text mode.
 
+** ~MARCXMLReader(fp, *, allow_unnamespaced=False)~
+
+Scan a well-formed UTF-8 MARCXML file for record byte ranges and their namespace bindings.
+Supports single records and collections. Pass ~allow_unnamespaced=True~ to include records
+from exports that omit the MARCXML namespace. Open the stream in binary mode.
+
+The offset scan assumes well-formed XML and files without a DTD. Record contents are
+parsed as needed. Convert other encodings to UTF-8 before opening the file.
+For field extraction, the reader can parse only the matching fields when the offset
+scan confirms that their byte markers are unambiguous. It parses the entire record
+for other XML layouts.
+
 ** ~close()~ / context manager
 
-Release the memory map. Safe to call twice. Afterwards ~len()~ is 0 and every other method
-raises ~ValueError~. ~with MARCReader(f) as reader:~ closes on exit. The file object
-itself is not closed.
+Release the memory map. Safe to call twice. Afterwards ~len()~ is 0 and the seek map is
+empty. Operations that read records, fields or indexes raise ~ValueError~. Both readers
+close on context exit and leave the file object open.
 
 * Records
 
@@ -93,6 +106,8 @@ Raises ~ValueError~ if ~text~ is empty, or becomes empty once diacritics are rem
 ** ~get_all_values(field_spec)~
 
 ~list[list[str]]~ with one entry per record: every occurrence of ~field_spec~, or ~[]~.
+A bare data-field tag returns the indicators followed by each subfield's delimiter
+(~\x1f~), code and value. For XML, this string is assembled from the field's elements.
 
 ** ~foreach(field_specs, fn)~
 

@@ -1,2 +1,3 @@
 include fastmarc/py.typed
 include fastmarc/*.pyi
+include fastmarc/*.pyx
